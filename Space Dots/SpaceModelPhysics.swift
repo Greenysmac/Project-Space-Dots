@@ -208,4 +208,186 @@ enum SpaceModelPhysics {
             penetration: penetration
         )
     }
+
+    // MARK: Ceiling and tilt governors
+
+    /// Caps upward speed so one step cannot cross the ceiling.
+    /// y becomes min(velocity.y, (ceiling - height) / timeConstant); x and z are unchanged.
+    static func ceilingLimitedVelocity(
+        _ velocity: SIMD3<Float>,
+        height: Float,
+        ceiling: Float,
+        timeConstant: Float
+    ) -> SIMD3<Float> {
+        var limited = velocity
+        limited.y = min(velocity.y, (ceiling - height) / timeConstant)
+        return limited
+    }
+
+    /// Height after an overlap correction, never above the ceiling. A correction may
+    /// only raise the body up to the ceiling; a body already above it is not pushed
+    /// further up (or snapped down), and a downward move is unchanged.
+    static func ceilingClampedCorrectedHeight(
+        corrected: Float,
+        previous: Float,
+        ceiling: Float
+    ) -> Float {
+        min(corrected, max(previous, ceiling))
+    }
+
+    /// Angle between the body's up axis and world up (0...π), and the unit horizontal
+    /// world axis about which a positive turn increases that angle.
+    static func tilt(of orientation: simd_quatf) -> (angle: Float, axis: SIMD3<Float>) {
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        let up = orientation.act(worldUp)
+        let angle = acos(min(max(up.y, -1), 1))
+        let cross = simd_cross(worldUp, up)
+        let axis = simd_length(cross) > 1e-6 ? simd_normalize(cross) : SIMD3<Float>(1, 0, 0)
+        return (angle, axis)
+    }
+
+    /// Swing-twist clamp. Returns the orientation unchanged when its tilt is at or below
+    /// `limit`. Otherwise keeps the twist about body up and the tilt direction, and
+    /// caps the swing angle at `limit`.
+    static func clampedTilt(_ orientation: simd_quatf, limit: Float) -> simd_quatf {
+        let current = tilt(of: orientation)
+        guard current.angle > limit else { return orientation }
+        let swing = simd_quatf(angle: current.angle, axis: current.axis)
+        let twist = swing.inverse * orientation
+        let limitedSwing = simd_quatf(angle: limit, axis: current.axis)
+        return simd_normalize(limitedSwing * twist)
+    }
+
+    /// Tilt (angle between body up and world up) after one finite step that turns
+    /// `orientation` by `angularVelocity` for `deltaTime`, as the integrator does.
+    static func finiteStepTilt(
+        angularVelocity: SIMD3<Float>,
+        orientation: simd_quatf,
+        deltaTime: Float
+    ) -> Float {
+        let speed = simd_length(angularVelocity)
+        guard speed > 0.0001 else { return tilt(of: orientation).angle }
+        let rotation = simd_quatf(angle: speed * deltaTime, axis: angularVelocity / speed)
+        return tilt(of: simd_normalize(rotation * orientation)).angle
+    }
+
+    /// Sets the component of `angularVelocity` along the tilt axis to `axisRate`, then
+    /// shrinks the remaining transverse part (everything except the world-up component
+    /// and the axis component) by the largest factor for which one finite step of
+    /// `deltaTime` ends at a tilt of `limit` or less. The world-up component is never
+    /// changed. When even a
+    /// zero remainder ends above `limit`, that zero-remainder result is returned, so
+    /// the remainder never adds tilt on top of the commanded axis rate.
+    static func tiltBoundedAngularVelocity(
+        _ angularVelocity: SIMD3<Float>,
+        orientation: simd_quatf,
+        axisRate: Float,
+        limit: Float,
+        deltaTime: Float
+    ) -> SIMD3<Float> {
+        let current = tilt(of: orientation)
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        let original = simd_dot(angularVelocity, current.axis)
+        let adjusted = angularVelocity + (axisRate - original) * current.axis
+        // The world-up component (heading spin and precession) is kept exactly. Only
+        // the remaining transverse part, which can add tilt, is scaled.
+        let spin = simd_dot(adjusted, worldUp) * worldUp
+        let residual = adjusted - spin - axisRate * current.axis
+        func endTilt(_ axisScale: Float, _ residualScale: Float) -> Float {
+            finiteStepTilt(
+                angularVelocity: spin + axisScale * axisRate * current.axis
+                    + residualScale * residual,
+                orientation: orientation,
+                deltaTime: deltaTime
+            )
+        }
+        /// Largest scale in 0...1 whose end tilt is within `allowed`, assuming 0 is.
+        func largestScale(allowed: Float, _ tiltAt: (Float) -> Float) -> Float {
+            if tiltAt(1) <= allowed { return 1 }
+            var low: Float = 0
+            var high: Float = 1
+            for _ in 0..<24 {
+                let middle = (low + high) / 2
+                if tiltAt(middle) <= allowed { low = middle } else { high = middle }
+            }
+            return low
+        }
+        // The commanded axis rate may itself overshoot in one finite step (a fast turn
+        // back through upright). Scale it when the body starts at or under the limit.
+        // Above the limit (a settle) the commanded rate is kept as given.
+        let axisScale: Float = current.angle <= limit
+            ? largestScale(allowed: limit) { endTilt($0, 0) }
+            : 1
+        let allowed = max(limit, endTilt(axisScale, 0))
+        let residualScale = largestScale(allowed: allowed) { endTilt(axisScale, $0) }
+        return spin + axisScale * axisRate * current.axis + residualScale * residual
+    }
+
+    /// Tilt governor. Along the tilt axis: a soft spring wall past `wallStart`, then a
+    /// hard cap of (limit - angle) / timeConstant. The transverse remainder is then
+    /// bounded so a finite step of `deltaTime` cannot end above `limit` (see
+    /// `tiltBoundedAngularVelocity`). The world-up component is left alone.
+    static func tiltGovernedAngularVelocity(
+        _ angularVelocity: SIMD3<Float>,
+        orientation: simd_quatf,
+        wallStart: Float,
+        limit: Float,
+        wallStiffness: Float,
+        timeConstant: Float,
+        deltaTime: Float
+    ) -> SIMD3<Float> {
+        let current = tilt(of: orientation)
+        var rate = simd_dot(angularVelocity, current.axis)
+        if current.angle > wallStart {
+            rate -= wallStiffness * (current.angle - wallStart) * deltaTime
+        }
+        rate = min(rate, (limit - current.angle) / timeConstant)
+        return tiltBoundedAngularVelocity(
+            angularVelocity,
+            orientation: orientation,
+            axisRate: rate,
+            limit: limit,
+            deltaTime: deltaTime
+        )
+    }
+
+    /// Cubic Hermite from (start, startRate) at t = 0 to (end, 0) at t = duration.
+    struct SettleCurve: Equatable {
+        let start: Float
+        let startRate: Float
+        let end: Float
+        let duration: Float
+
+        func value(at time: Float) -> Float {
+            if time <= 0 { return start }
+            if time >= duration { return end }
+            let s = time / duration
+            let s2 = s * s
+            let s3 = s2 * s
+            return (2 * s3 - 3 * s2 + 1) * start
+                + (s3 - 2 * s2 + s) * duration * startRate
+                + (-2 * s3 + 3 * s2) * end
+        }
+
+        func rate(at time: Float) -> Float {
+            if time <= 0 { return startRate }
+            if time >= duration { return 0 }
+            let s = time / duration
+            let s2 = s * s
+            let slope = (6 * s2 - 6 * s) * start
+                + (3 * s2 - 4 * s + 1) * duration * startRate
+                + (-6 * s2 + 6 * s) * end
+            return slope / duration
+        }
+    }
+
+    /// The commanded rate: the curve's rate plus a pull back toward its value.
+    static func settleRate(
+        _ curve: SettleCurve,
+        time: Float,
+        current: Float,
+        trackingTimeConstant: Float
+    ) -> Float {
+        curve.rate(at: time) + (curve.value(at: time) - current) / trackingTimeConstant
+    }
 }

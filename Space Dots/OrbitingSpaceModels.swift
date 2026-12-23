@@ -24,11 +24,25 @@ final class OrbitingSpaceModels: Entity {
         let orbitVerticalAngularVelocity: ClosedRange<Float>
         let spinAxis: SIMD3<Float>
         let spinSpeed: Float
+        /// Allowed size factors for two-hand resize, as multiples of the load size.
+        let sizeLimits: ClosedRange<Float>
+        /// Distance band from the viewer's head for the model's center.
+        var comfortableReach: ClosedRange<Float> = 0.42...0.78
+        var hoverBoxHalfExtents = SIMD3<Float>(repeating: 1.10)
+        /// Settled drift is pulled back softly beyond this distance.
+        var driftRadius: Float = 1.15
+        /// Range for Orbiter.orbitVerticalAmplitudeScale.
+        var verticalAmplitudeRange: ClosedRange<Float> = 0.52...0.88
+        /// True only for the Blip-A: its hull stays below the Home start button.
+        var keepsBelowStartButton = false
     }
 
     // Grace is 20% smaller and the Hail Mary 10% smaller than the previous
-    // presentation sizes (0.102 m and 0.294 m). The Blip-A is a little
-    // larger than the Hail Mary and orbits below and in front of the others.
+    // presentation sizes (0.102 m and 0.294 m). The Blip-A is 1.5 m, five
+    // times its first size. Its center stays 1.0-1.4 m out, beyond the
+    // others, so its 0.75 m half-length never reaches the viewer's head
+    // while the near end stays within arm's reach. The Blip-A orbits below
+    // the panel, and each model's size limits come from SpaceModelSizing.
     private static let menuModels: [MenuModel] = [
         MenuModel(
             assetName: "Rockey's Grace-model",
@@ -42,7 +56,8 @@ final class OrbitingSpaceModels: Entity {
             orbitTiltSpeed: 0.16,
             orbitVerticalAngularVelocity: 0.018...0.031,
             spinAxis: SIMD3<Float>(0.28, 1.0, 0.16),
-            spinSpeed: 0.08
+            spinSpeed: 0.08,
+            sizeLimits: SpaceModelSizing.graceLimits
         ),
         MenuModel(
             assetName: "Rockey's Grace-ship",
@@ -56,30 +71,60 @@ final class OrbitingSpaceModels: Entity {
             orbitTiltSpeed: -0.12,
             orbitVerticalAngularVelocity: -0.029 ... -0.014,
             spinAxis: SIMD3<Float>(-0.18, 0.85, 0.32),
-            spinSpeed: -0.07
+            spinSpeed: -0.07,
+            sizeLimits: SpaceModelSizing.hailMaryLimits
         ),
         MenuModel(
             assetName: "Blip-A-ship",
             colliderName: "BlipAShipCollision",
-            targetSize: 0.30,
+            targetSize: 0.30 * 5.0,
             mass: 6.0,
             travelSpeed: 0.02,
-            orbitCenterOffset: SIMD3<Float>(0.02, -0.16, 0.09),
+            orbitCenterOffset: SIMD3<Float>(0.02, -0.38, -0.50),
             orbitPhase: 1.75,
             orbitAngularVelocity: 0.017,
             orbitTiltSpeed: 0.09,
             orbitVerticalAngularVelocity: 0.012...0.022,
             spinAxis: SIMD3<Float>(0.1, 1.0, -0.22),
-            spinSpeed: 0.05
+            spinSpeed: 0.05,
+            sizeLimits: SpaceModelSizing.blipALimits,
+            comfortableReach: 1.0...1.4,
+            hoverBoxHalfExtents: SIMD3<Float>(repeating: 1.8),
+            driftRadius: 1.6,
+            verticalAmplitudeRange: 0.30...0.55,
+            keepsBelowStartButton: true
         )
     ]
 
-    private struct Orbiter {
-        let entity: Entity
+    /// Load-time values for a resizable Home model. Every size-derived value is
+    /// recomputed from these times the current size factor.
+    private struct LoadSizing {
         let collisionRadius: Float
         let sweptCollisionProxies: [CollisionProxy]
+        let collisionHullVertices: [[SIMD3<Float>]]   // empty for the fallback collider
+        let colliderSize: SIMD3<Float>
         let mass: Float
-        let localInertia: SIMD3<Float>
+        let comfortableReach: ClosedRange<Float>
+        let targetSize: Float
+        let sizeLimits: ClosedRange<Float>
+    }
+
+    private struct Orbiter {
+        let entity: Entity
+        var collisionRadius: Float
+        var sweptCollisionProxies: [CollisionProxy]
+        var mass: Float
+        var localInertia: SIMD3<Float>
+        /// Set only for Home models; nil means the orbiter is not resizable.
+        var loadSizing: LoadSizing? = nil
+        /// Current size factor (1.0 is the load size). In memory only.
+        var sizeFactor: Float = 1.0
+        var sizeFactorAtGrabStart: Float = 1.0
+        /// Shapes passed to `scene.convexCast`, which applies no transform scale.
+        var castShapes: [ShapeResource] = []
+        /// Size factor the `castShapes` were cooked for.
+        var castShapesSizeFactor: Float = 1.0
+        var castShapesBuildIsRunning = false
         let infraredOverlay: Entity?
         let isMenuOnly: Bool
         let allowsAutomaticRotation: Bool
@@ -129,6 +174,24 @@ final class OrbitingSpaceModels: Entity {
         var collisionCooldown: Float = 0.0
         var lastSafePosition: SIMD3<Float> = .zero
         var lastSafeOrientation = simd_quatf(angle: 0, axis: [0, 1, 0])
+        var comfortableReach: ClosedRange<Float> = 0.42...0.78
+        var hoverBoxHalfExtents = SIMD3<Float>(repeating: 1.10)
+        var driftRadius: Float = 1.15
+        /// Hull bounds about the Wrapper origin at 1.0x; nil means no button rule.
+        var buttonCeiling: SpaceModelSizing.HullTopExtents? = nil
+        /// Active settle after a release or the end of a throw; nil otherwise.
+        var ceilingSettle: CeilingSettle? = nil
+    }
+
+    /// In-memory settle toward the button ceiling (never persisted).
+    private struct CeilingSettle {
+        var elapsed: Float = 0
+        /// Size factor at release.
+        let sizeFactor: Float
+        /// Nil when the center started at or below the governed line.
+        let height: SpaceModelPhysics.SettleCurve?
+        /// Nil when the tilt started at or below `blipAGovernedTiltLimit`.
+        let tilt: SpaceModelPhysics.SettleCurve?
     }
 
     private struct PendingModelCollision {
@@ -142,6 +205,8 @@ final class OrbitingSpaceModels: Entity {
 
     private var orbiters: [Orbiter] = []
     private var pendingModelCollisions: [PendingModelCollision] = []
+    /// Orbiter indices already traced as over their center ceiling (in memory only).
+    private var blipAOverCeilingTraced: Set<Int> = []
     private var isOrbitingVisible = true
     private var needsInitialPlacement = false
     private var movieModelsAreHidden = false
@@ -167,8 +232,6 @@ final class OrbitingSpaceModels: Entity {
 
     private let hoverCenter = SIMD3<Float>(0.0, -0.05, -0.70)
     private let hoverBoxHalfExtents = SIMD3<Float>(1.10, 1.10, 1.10)
-    private let comfortableReachMinimum: Float = 0.42
-    private let comfortableReachMaximum: Float = 0.78
     private let automaticOrbitMinimumSeparation: Float = 0.34
     private let automaticOrbitSeparationStrength: Float = 0.90
     private let freeFlightDuration: Float = 3.5
@@ -185,6 +248,22 @@ final class OrbitingSpaceModels: Entity {
     private let returnEscapeCooldownDuration: Float = 0.45
     private let parkedHoverAmplitude: Float = 0.008
     private let parkedHoverAngularSpeed: Float = 1.2
+    /// Governed line = center ceiling - this. Absorbs overlap correction and the
+    /// sub-frame pull of advanceFlight.
+    private let blipACeilingMargin: Float = 0.02
+    /// Upward speed cap = (line - height) / this. Must exceed the 1/30 s frame cap.
+    private let blipACeilingTimeConstant: Float = 0.25
+    /// Tilt where the soft spring wall starts.
+    private let blipATiltWallStart: Float = 0.16
+    /// Hard tilt for the governor: blipATumbleLimit - 0.02 rad of per-frame error.
+    private let blipAGovernedTiltLimit: Float = 0.20
+    /// Spring wall stiffness in 1/s². Turns back tilt rates up to about 0.1 rad/s inside the wall.
+    private let blipATiltWallStiffness: Float = 4.0
+    private let blipATiltTimeConstant: Float = 0.25
+    /// Settle time named by criterion 2.7.
+    private let blipASettleDuration: Float = 4.0
+    /// How tightly the settle follows its curve.
+    private let blipASettleTrackingTimeConstant: Float = 0.3
 
     required init() {
         super.init()
@@ -230,8 +309,11 @@ final class OrbitingSpaceModels: Entity {
                 colliderSize.z
             ) * 0.5
             let mass = spec.mass
-            let localInertia = boxInertia(size: colliderSize, mass: mass)
-                * SpaceModelPhysics.rotationalInertiaMultiplier
+            let localInertia = SpaceModelSizing.scaledLocalInertia(
+                loadColliderSize: colliderSize,
+                loadMass: mass,
+                factor: 1
+            )
             let colliderShapes: [ShapeResource]
             let sweptCollisionProxies: [CollisionProxy]
             let collisionHullVertices: [[SIMD3<Float>]]
@@ -338,7 +420,7 @@ final class OrbitingSpaceModels: Entity {
                 orbitVerticalAngularVelocity: Float.random(
                     in: spec.orbitVerticalAngularVelocity
                 ),
-                orbitVerticalAmplitudeScale: Float.random(in: 0.52...0.88),
+                orbitVerticalAmplitudeScale: Float.random(in: spec.verticalAmplitudeRange),
                 entryDelayRemaining: .greatestFiniteMagnitude,
                 spinAxis: simd_normalize(spec.spinAxis),
                 spinAngle: 0.0,
@@ -346,7 +428,148 @@ final class OrbitingSpaceModels: Entity {
                 lastSafePosition: wrapper.position
             ))
             orbiters[orbiters.count - 1].collisionHullVertices = collisionHullVertices
+            orbiters[orbiters.count - 1].comfortableReach = spec.comfortableReach
+            orbiters[orbiters.count - 1].hoverBoxHalfExtents = spec.hoverBoxHalfExtents
+            orbiters[orbiters.count - 1].driftRadius = spec.driftRadius
+            if spec.keepsBelowStartButton {
+                let extents = SpaceModelSizing.hullTopExtents(vertices: collisionHullVertices)
+                    ?? SpaceModelSizing.hullTopExtents(
+                        minimum: visualBounds.min, maximum: visualBounds.max
+                    )
+                    ?? {
+                        AppTrace.mark("CEILING Blip-A extents unavailable; using targetSize bound")
+                        return SpaceModelSizing.HullTopExtents(
+                            maxHeight: spec.targetSize / 2,
+                            horizontalReach: spec.targetSize / 2
+                        )
+                    }()
+                orbiters[orbiters.count - 1].buttonCeiling = extents
+                let startPosition = entryPositionUnderCeiling(
+                    wrapper.position, for: orbiters.count - 1
+                )
+                wrapper.position = startPosition
+                orbiters[orbiters.count - 1].lastSafePosition = startPosition
+            }
+            orbiters[orbiters.count - 1].castShapes = colliderShapes
+            orbiters[orbiters.count - 1].castShapesSizeFactor = 1
+            orbiters[orbiters.count - 1].loadSizing = LoadSizing(
+                collisionRadius: collisionRadius,
+                sweptCollisionProxies: sweptCollisionProxies,
+                collisionHullVertices: collisionHullVertices,
+                colliderSize: colliderSize,
+                mass: mass,
+                comfortableReach: spec.comfortableReach,
+                targetSize: spec.targetSize,
+                sizeLimits: spec.sizeLimits
+            )
             setRockyInputEnabled(false, for: orbiters.count - 1)
+        }
+    }
+
+    /// Recomputes every size-derived value from the load-time values times
+    /// `factor`. Never reads the previous scaled values.
+    private func applySizeFactor(_ factor: Float, to index: Int) {
+        guard orbiters.indices.contains(index),
+              let load = orbiters[index].loadSizing else { return }
+        orbiters[index].sizeFactor = factor
+        orbiters[index].collisionRadius = SpaceModelSizing.scaledRadius(
+            load.collisionRadius, factor: factor
+        )
+        orbiters[index].sweptCollisionProxies = load.sweptCollisionProxies.map {
+            let scaled = SpaceModelSizing.scaledProxy(
+                center: $0.center, radius: $0.radius, factor: factor
+            )
+            return CollisionProxy(center: scaled.center, radius: scaled.radius)
+        }
+        orbiters[index].collisionHullVertices = SpaceModelSizing.scaledHullVertices(
+            load.collisionHullVertices, factor: factor
+        )
+        orbiters[index].mass = SpaceModelSizing.scaledMass(load.mass, factor: factor)
+        orbiters[index].localInertia = SpaceModelSizing.scaledLocalInertia(
+            loadColliderSize: load.colliderSize,
+            loadMass: load.mass,
+            factor: factor
+        )
+        orbiters[index].comfortableReach = SpaceModelSizing.scaledComfortableReach(
+            load: load.comfortableReach,
+            targetSize: load.targetSize,
+            factor: factor
+        )
+        if var body = orbiters[index].entity.components[PhysicsBodyComponent.self] {
+            body.massProperties.mass = orbiters[index].mass
+            orbiters[index].entity.components.set(body)
+        }
+        rebuildCastShapesIfNeeded(for: index)
+    }
+
+    /// Clamps a Home Wrapper's scale to its model's limits, keeps it uniform,
+    /// and updates every size-derived value when the factor changed.
+    func applyGestureScale(_ entity: Entity) {
+        guard let index = index(for: entity),
+              let load = orbiters[index].loadSizing else { return }
+        let wrapper = orbiters[index].entity
+        let previous = orbiters[index].sizeFactor
+        let factor = SpaceModelSizing.sizeFactor(
+            fromScale: wrapper.scale,
+            limits: load.sizeLimits,
+            lastValid: previous
+        )
+        let uniform = SIMD3<Float>(repeating: factor)
+        if wrapper.scale != uniform {
+            wrapper.scale = uniform
+        }
+        if factor != previous {
+            applySizeFactor(factor, to: index)
+        }
+    }
+
+    /// Re-cooks the convex-cast shapes from the current scaled hull vertices.
+    /// One cook per model runs at a time; stale results are dropped.
+    private func rebuildCastShapesIfNeeded(for index: Int) {
+        guard orbiters.indices.contains(index) else { return }
+        let orbiter = orbiters[index]
+        guard !orbiter.collisionHullVertices.isEmpty,
+              !orbiter.castShapesBuildIsRunning,
+              orbiter.castShapesSizeFactor != orbiter.sizeFactor else { return }
+        let wrapper = orbiter.entity
+        let factor = orbiter.sizeFactor
+        let vertices = orbiter.collisionHullVertices
+        orbiters[index].castShapesBuildIsRunning = true
+        Task { @MainActor [weak self] in
+            var shapes: [ShapeResource] = []
+            var failure: Error?
+            do {
+                for start in stride(from: 0, to: vertices.count, by: 8) {
+                    let batch = try await withThrowingTaskGroup(of: (Int, ShapeResource).self) { group in
+                        for hull in start..<min(start + 8, vertices.count) {
+                            let hullVertices = vertices[hull]
+                            group.addTask {
+                                (hull, try await ShapeResource.generateConvex(from: hullVertices))
+                            }
+                        }
+                        var result: [(Int, ShapeResource)] = []
+                        for try await shape in group { result.append(shape) }
+                        return result.sorted { $0.0 < $1.0 }.map(\.1)
+                    }
+                    shapes.append(contentsOf: batch)
+                }
+            } catch {
+                failure = error
+            }
+            guard let self,
+                  let current = self.orbiters.firstIndex(where: { $0.entity === wrapper })
+            else { return }
+            self.orbiters[current].castShapesBuildIsRunning = false
+            if let failure {
+                AppTrace.mark("COLLIDER \(wrapper.name) rescale cook failed factor=\(factor): \(failure)")
+                return
+            }
+            if self.orbiters[current].sizeFactor == factor {
+                self.orbiters[current].castShapes = shapes
+                self.orbiters[current].castShapesSizeFactor = factor
+            } else {
+                self.rebuildCastShapesIfNeeded(for: current)
+            }
         }
     }
 
@@ -384,6 +607,7 @@ final class OrbitingSpaceModels: Entity {
             orbiters[index].entity.components.set(
                 OpacityComponent(opacity: 1.0)
             )
+            beginCeilingSettleIfNeeded(for: index)
         }
     }
 
@@ -494,6 +718,12 @@ final class OrbitingSpaceModels: Entity {
         let deltaTime = min(max(deltaTime, 0), 1.0 / 30.0)
         guard deltaTime > 0 else { return }
 
+        // Clamp and sync the gesture scale before collisions run.
+        for index in orbiters.indices
+        where orbiters[index].entity.isEnabled && orbiters[index].loadSizing != nil {
+            applyGestureScale(orbiters[index].entity)
+        }
+
         for index in orbiters.indices {
             guard orbiters[index].entity.isEnabled else { continue }
 
@@ -538,6 +768,8 @@ final class OrbitingSpaceModels: Entity {
                 captureNativeGrabMotion(for: index)
                 continue
             }
+            // End of this model's frame, including the early `continue` paths.
+            defer { advanceCeilingSettle(for: index, deltaTime: deltaTime) }
 
             // Entry/presentation remains choreographed; settled Rocky props drift freely.
             if orbiters[index].isMenuOnly,
@@ -545,6 +777,9 @@ final class OrbitingSpaceModels: Entity {
                !orbiters[index].isFreeFloating,
                !orbiters[index].isReturning {
                 beginWeightlessFlight(for: index, seedSpin: true)
+            }
+            if orbiters[index].hasManualOrientation {
+                governBlipATilt(for: index, deltaTime: deltaTime)
             }
             integrateImpactRotation(for: index, deltaTime: deltaTime)
             if orbiters[index].isFreeFloating {
@@ -561,11 +796,16 @@ final class OrbitingSpaceModels: Entity {
                     velocity = simd_mix(velocity, desiredVelocity,
                         SIMD3<Float>(repeating: 1 - exp(-deltaTime / 18.0)))
                 }
+                velocity = governBlipAVelocity(
+                    for: index, velocity: velocity,
+                    height: position.y, deltaTime: deltaTime
+                )
                 SpaceModelPhysics.advanceFlight(
                     position: &position, velocity: &velocity,
                     deltaTime: deltaTime,
                     freeRadius: orbiters[index].isReturning
-                        ? maximumFreeFlightDistance - freeFlightBrakingDistance : 1.15
+                        ? maximumFreeFlightDistance - freeFlightBrakingDistance
+                        : orbiters[index].driftRadius
                 )
                 orbiters[index].entity.position = position
                 orbiters[index].velocity = velocity
@@ -574,6 +814,7 @@ final class OrbitingSpaceModels: Entity {
                     orbiters[index].releaseVelocity = velocity
                     if orbiters[index].returnDelay == 0 {
                         orbiters[index].isFreeFloating = false
+                        beginCeilingSettleIfNeeded(for: index)
                     }
                 }
                 continue
@@ -655,6 +896,10 @@ final class OrbitingSpaceModels: Entity {
                     SIMD3<Float>(repeating: steering)
                 )
             }
+            orbiters[index].velocity = governBlipAVelocity(
+                for: index, velocity: orbiters[index].velocity,
+                height: orbiters[index].entity.position.y, deltaTime: deltaTime
+            )
             orbiters[index].lastSafePosition = orbiters[index].entity.position
             let positionBeforeReturnStep = orbiters[index].entity.position
             orbiters[index].entity.position += orbiters[index].velocity * deltaTime
@@ -726,17 +971,24 @@ final class OrbitingSpaceModels: Entity {
             } else if let releaseOrientation = orbiters[index].orientationReturnStart {
                 orbiters[index].orientationReturnElapsed += deltaTime
                 let blend = smoothstep(min(1.0, orbiters[index].orientationReturnElapsed / 2.0))
-                orbiters[index].entity.orientation = simd_slerp(releaseOrientation, primaryRotation * tumbleX * tumbleY * tumbleZ, blend)
+                let blended = simd_slerp(releaseOrientation, primaryRotation * tumbleX * tumbleY * tumbleZ, blend)
+                orbiters[index].entity.orientation = orbiters[index].buttonCeiling != nil
+                    ? SpaceModelPhysics.clampedTilt(blended, limit: blipAGovernedTiltLimit)
+                    : blended
                 if blend == 1.0 {
                     orbiters[index].orientationReturnStart = nil
                 }
             } else if !orbiters[index].hasManualOrientation {
-                orbiters[index].entity.orientation = primaryRotation * tumbleX * tumbleY * tumbleZ
+                let automatic = primaryRotation * tumbleX * tumbleY * tumbleZ
+                orbiters[index].entity.orientation = orbiters[index].buttonCeiling != nil
+                    ? SpaceModelPhysics.clampedTilt(automatic, limit: blipAGovernedTiltLimit)
+                    : automatic
             }
         }
 
         queueSweptModelCollisions()
         resolvePendingModelCollisions(deltaTime: deltaTime)
+        traceBlipACeilingOverage()
         keepOrbitersInsideHoverBox()
         updateMovieModelPresentation(deltaTime: deltaTime)
         updatePropsPresentation(deltaTime: deltaTime)
@@ -848,13 +1100,23 @@ final class OrbitingSpaceModels: Entity {
             orbiters[index].angularVelocity = .zero
             orbiters[index].hasManualOrientation = false
             orbiters[index].orientationReturnStart = orbiters[index].entity.orientation
+            if orbiters[index].buttonCeiling != nil {
+                orbiters[index].orientationReturnStart = SpaceModelPhysics.clampedTilt(
+                    orbiters[index].entity.orientation,
+                    limit: blipAGovernedTiltLimit
+                )
+                orbiters[index].ceilingSettle = nil
+            }
             orbiters[index].orientationReturnElapsed = 0.0
             orbiters[index].orbitPhase = Float.random(in: 0...(2.0 * .pi))
             orbiters[index].orbitTiltPhase = Float.random(in: 0...(2.0 * .pi))
             orbiters[index].orbitVerticalPhase = Float.random(in: 0...(2.0 * .pi))
-            orbiters[index].entity.position = horizontalEntryPosition(
+            let reentryPosition = horizontalEntryPosition(
                 forRevealIndex: index,
                 leadingSide: returnLeadingSide
+            )
+            orbiters[index].entity.position = entryPositionUnderCeiling(
+                reentryPosition, for: index
             )
             orbiters[index].collisionCooldown = movieModelFadeDuration
             orbiters[index].lastSafePosition = orbiters[index].entity.position
@@ -1061,6 +1323,8 @@ final class OrbitingSpaceModels: Entity {
             orbiters[index].collisionCooldown = 0
         }
         orbiters[index].isGrabbed = true
+        orbiters[index].ceilingSettle = nil
+        orbiters[index].sizeFactorAtGrabStart = orbiters[index].sizeFactor
         orbiters[index].isFreeFloating = false
         orbiters[index].wasParkedBeforeGrab = orbiters[index].isParked
         orbiters[index].isParked = false
@@ -1253,6 +1517,8 @@ final class OrbitingSpaceModels: Entity {
             orbiters[index].isReturning = true
             orbiters[index].returnDelay = freeFlightDuration
             orbiters[index].returnDampingDuration = 4.0
+        } else {
+            beginCeilingSettleIfNeeded(for: index)
         }
 
         orbiters[index].wasParkedBeforeGrab = false
@@ -1261,6 +1527,10 @@ final class OrbitingSpaceModels: Entity {
         orbiters[index].lastDragPosition = nil
         orbiters[index].lastDragOrientation = nil
         orbiters[index].lastDragTime = nil
+
+        if orbiters[index].sizeFactor != orbiters[index].sizeFactorAtGrabStart {
+            AppTrace.mark("ORBIT resize index=\(index) factor=\(orbiters[index].sizeFactor)")
+        }
     }
 
     func queueModelCollision(
@@ -1556,6 +1826,176 @@ final class OrbitingSpaceModels: Entity {
         entity.scale = SIMD3<Float>(repeating: scale)
     }
 
+    /// Center ceiling for the orbiter's size factor (the frozen one while settling);
+    /// nil without a button ceiling.
+    private func centerCeiling(for orbiter: Orbiter) -> Float? {
+        guard let extents = orbiter.buttonCeiling else { return nil }
+        return SpaceModelSizing.blipACenterCeiling(
+            sizeFactor: orbiter.ceilingSettle?.sizeFactor ?? orbiter.sizeFactor,
+            extents: extents
+        )
+    }
+
+    /// Center ceiling minus the margin; nil without a button ceiling.
+    private func governedLine(for orbiter: Orbiter) -> Float? {
+        centerCeiling(for: orbiter).map { $0 - blipACeilingMargin }
+    }
+
+    /// The single gate for every button-rule code path.
+    private func isUnderButtonRule(_ index: Int) -> Bool {
+        let orbiter = orbiters[index]
+        return orbiter.buttonCeiling != nil
+            && orbiter.entity.isEnabled
+            && orbiter.entryDelayRemaining <= 0
+            && !orbiter.isGrabbed
+            && !orbiter.isParked
+            && !(orbiter.isReturning && orbiter.returnDelay > 0)
+    }
+
+    /// Caps the Blip-A's upward speed (or follows the settle curve). Velocity only;
+    /// never writes the position. Unchanged outside the button rule.
+    private func governBlipAVelocity(
+        for index: Int,
+        velocity: SIMD3<Float>,
+        height: Float,
+        deltaTime: Float
+    ) -> SIMD3<Float> {
+        guard isUnderButtonRule(index),
+              let line = governedLine(for: orbiters[index]) else { return velocity }
+        if let settle = orbiters[index].ceilingSettle, let curve = settle.height {
+            var settled = velocity
+            settled.y = SpaceModelPhysics.settleRate(
+                curve,
+                time: settle.elapsed,
+                current: height,
+                trackingTimeConstant: blipASettleTrackingTimeConstant
+            )
+            return settled
+        }
+        return SpaceModelPhysics.ceilingLimitedVelocity(
+            velocity,
+            height: height,
+            ceiling: line,
+            timeConstant: blipACeilingTimeConstant
+        )
+    }
+
+    /// Keeps the Blip-A's tilt under the limit by changing angular velocity only.
+    private func governBlipATilt(for index: Int, deltaTime: Float) {
+        guard isUnderButtonRule(index) else { return }
+        let orientation = orbiters[index].entity.orientation
+        if let settle = orbiters[index].ceilingSettle, let curve = settle.tilt {
+            let current = SpaceModelPhysics.tilt(of: orientation)
+            let rate = SpaceModelPhysics.settleRate(
+                curve,
+                time: settle.elapsed,
+                current: current.angle,
+                trackingTimeConstant: blipASettleTrackingTimeConstant
+            )
+            orbiters[index].angularVelocity = SpaceModelPhysics.tiltBoundedAngularVelocity(
+                orbiters[index].angularVelocity,
+                orientation: orientation,
+                axisRate: rate,
+                limit: blipAGovernedTiltLimit,
+                deltaTime: deltaTime
+            )
+            return
+        }
+        orbiters[index].angularVelocity = SpaceModelPhysics.tiltGovernedAngularVelocity(
+            orbiters[index].angularVelocity,
+            orientation: orientation,
+            wallStart: blipATiltWallStart,
+            limit: blipAGovernedTiltLimit,
+            wallStiffness: blipATiltWallStiffness,
+            timeConstant: blipATiltTimeConstant,
+            deltaTime: deltaTime
+        )
+    }
+
+    /// Traces once per event when the Blip-A's center is above its center ceiling.
+    private func traceBlipACeilingOverage() {
+        for index in orbiters.indices {
+            guard isUnderButtonRule(index),
+                  orbiters[index].ceilingSettle?.height == nil,
+                  let ceiling = centerCeiling(for: orbiters[index]) else {
+                blipAOverCeilingTraced.remove(index)
+                continue
+            }
+            let over = orbiters[index].entity.position.y - ceiling
+            if over > 0 {
+                if blipAOverCeilingTraced.insert(index).inserted {
+                    AppTrace.mark("CEILING Blip-A over by \(over) m")
+                }
+            } else {
+                blipAOverCeilingTraced.remove(index)
+            }
+        }
+    }
+
+    /// Starts a settle when the Blip-A's center is above the governed line or its
+    /// tilt is above the governed limit. Freezes the size factor. No-op otherwise.
+    private func beginCeilingSettleIfNeeded(for index: Int) {
+        guard orbiters[index].buttonCeiling != nil,
+              let line = governedLine(for: orbiters[index]) else { return }
+        let sizeFactor = orbiters[index].sizeFactor
+        let height = orbiters[index].entity.position.y
+        var heightCurve: SpaceModelPhysics.SettleCurve?
+        if height > line {
+            heightCurve = SpaceModelPhysics.SettleCurve(
+                start: height,
+                startRate: orbiters[index].velocity.y,
+                end: line - blipACeilingMargin,
+                duration: blipASettleDuration
+            )
+        }
+        let currentTilt = SpaceModelPhysics.tilt(of: orbiters[index].entity.orientation)
+        var tiltCurve: SpaceModelPhysics.SettleCurve?
+        if currentTilt.angle > blipAGovernedTiltLimit {
+            tiltCurve = SpaceModelPhysics.SettleCurve(
+                start: currentTilt.angle,
+                startRate: simd_dot(orbiters[index].angularVelocity, currentTilt.axis),
+                end: blipATiltWallStart,
+                duration: blipASettleDuration
+            )
+        }
+        guard heightCurve != nil || tiltCurve != nil else { return }
+        orbiters[index].ceilingSettle = CeilingSettle(
+            sizeFactor: sizeFactor,
+            height: heightCurve,
+            tilt: tiltCurve
+        )
+        AppTrace.mark(
+            "CEILING settle start index=\(index) "
+                + "heightAboveLine=\(height - line) tilt=\(currentTilt.angle)"
+        )
+    }
+
+    /// Advances the settle clock and clears the settle at `blipASettleDuration`.
+    private func advanceCeilingSettle(for index: Int, deltaTime: Float) {
+        guard orbiters[index].ceilingSettle != nil else { return }
+        orbiters[index].ceilingSettle?.elapsed += deltaTime
+        guard let elapsed = orbiters[index].ceilingSettle?.elapsed,
+              elapsed >= blipASettleDuration else { return }
+        let line = governedLine(for: orbiters[index])
+        orbiters[index].ceilingSettle = nil
+        if let line, orbiters[index].entity.position.y > line {
+            AppTrace.mark(
+                "CEILING settle ended above line by "
+                    + "\(orbiters[index].entity.position.y - line) m"
+            )
+        }
+    }
+
+    /// Entry and re-entry start: y = min(y, governed line). Unchanged without a ceiling.
+    private func entryPositionUnderCeiling(
+        _ position: SIMD3<Float>, for index: Int
+    ) -> SIMD3<Float> {
+        guard let line = governedLine(for: orbiters[index]) else { return position }
+        var result = position
+        result.y = min(result.y, line)
+        return result
+    }
+
     private func orbitalTarget(for orbiter: Orbiter) -> SIMD3<Float> {
         let tilt = orbiter.orbitTiltPhase
         let tiltX = simd_quatf(angle: sin(tilt * 0.71) * 0.95, axis: [1.0, 0.0, 0.0])
@@ -1575,7 +2015,13 @@ final class OrbitingSpaceModels: Entity {
             inset: orbiter.collisionRadius,
             halfExtents: layout.halfExtents
         )
-        return positionInsideComfortableReach(boundedTarget)
+        let reachTarget = positionInsideComfortableReach(
+            boundedTarget, reach: orbiter.comfortableReach
+        )
+        guard let line = governedLine(for: orbiter) else { return reachTarget }
+        return SpaceModelSizing.targetUnderCeiling(
+            reachTarget, ceiling: line, reach: orbiter.comfortableReach
+        )
     }
 
     private func separatedOrbitalTarget(for index: Int) -> SIMD3<Float> {
@@ -1635,13 +2081,19 @@ final class OrbitingSpaceModels: Entity {
             inset: orbiter.collisionRadius,
             halfExtents: layout.halfExtents
         )
-        return positionInsideComfortableReach(boundedTarget)
+        let reachTarget = positionInsideComfortableReach(
+            boundedTarget, reach: orbiter.comfortableReach
+        )
+        guard let line = governedLine(for: orbiter) else { return reachTarget }
+        return SpaceModelSizing.targetUnderCeiling(
+            reachTarget, ceiling: line, reach: orbiter.comfortableReach
+        )
     }
 
     private func orbitLayout(
         for orbiter: Orbiter
     ) -> (center: SIMD3<Float>, radius: Float, halfExtents: SIMD3<Float>) {
-        (orbiter.orbitCenter, orbiter.orbitRadius, hoverBoxHalfExtents)
+        (orbiter.orbitCenter, orbiter.orbitRadius, orbiter.hoverBoxHalfExtents)
     }
 
     private func horizontalEntryPosition(forRevealIndex index: Int) -> SIMD3<Float> {
@@ -1692,7 +2144,8 @@ final class OrbitingSpaceModels: Entity {
     }
 
     private func positionInsideComfortableReach(
-        _ position: SIMD3<Float>
+        _ position: SIMD3<Float>,
+        reach: ClosedRange<Float>
     ) -> SIMD3<Float> {
         let distance = simd_length(position)
         let fallbackDirection = simd_normalize(hoverCenter)
@@ -1700,11 +2153,11 @@ final class OrbitingSpaceModels: Entity {
             ? position / distance
             : fallbackDirection
 
-        if distance > comfortableReachMaximum {
-            return direction * comfortableReachMaximum
+        if distance > reach.upperBound {
+            return direction * reach.upperBound
         }
-        if distance < comfortableReachMinimum {
-            return direction * comfortableReachMinimum
+        if distance < reach.lowerBound {
+            return direction * reach.lowerBound
         }
         return position
     }
@@ -1720,12 +2173,7 @@ final class OrbitingSpaceModels: Entity {
     }
 
     private func boxInertia(size: SIMD3<Float>, mass: Float) -> SIMD3<Float> {
-        let factor = mass / 12.0
-        return SIMD3<Float>(
-            factor * (size.y * size.y + size.z * size.z),
-            factor * (size.x * size.x + size.z * size.z),
-            factor * (size.x * size.x + size.y * size.y)
-        )
+        SpaceModelSizing.boxInertia(size: size, mass: mass)
     }
 
     private func integrateImpactRotation(for index: Int, deltaTime: Float) {
@@ -1761,7 +2209,7 @@ final class OrbitingSpaceModels: Entity {
         manipulation.dynamics.translationBehavior = .unconstrained
         manipulation.dynamics.primaryRotationBehavior = .unconstrained
         manipulation.dynamics.secondaryRotationBehavior = .unconstrained
-        manipulation.dynamics.scalingBehavior = .none
+        manipulation.dynamics.scalingBehavior = .unconstrained
         manipulation.dynamics.inertia = inertia
         manipulation.releaseBehavior = .stay
         manipulation.audioConfiguration = .none
@@ -1825,9 +2273,11 @@ final class OrbitingSpaceModels: Entity {
                     + secondRotation.act(first.lastSafePosition - second.lastSafePosition)
                 let castStartOrientation = secondRotation * first.lastSafeOrientation
                 guard first.collisionHullVertices.count == firstCollision.shapes.count else { continue }
+                guard first.castShapesSizeFactor == first.sizeFactor,
+                      first.castShapes.count == first.collisionHullVertices.count else { continue }
                 var earliestProgress: Float = 1.0
                 var earliestHit: CollisionCastHit?
-                for (shapeIndex, shape) in firstCollision.shapes.enumerated() {
+                for (shapeIndex, shape) in first.castShapes.enumerated() {
                     let hits = scene.convexCast(
                         convexShape: shape,
                         fromPosition: castStart, fromOrientation: castStartOrientation,
@@ -1918,13 +2368,40 @@ final class OrbitingSpaceModels: Entity {
                     orbiters[index].velocity = body.velocity
                     orbiters[index].angularVelocity = body.angularVelocity
                     beginCollisionCoast(for: index)
+                    if isUnderButtonRule(index), orbiters[index].ceilingSettle == nil,
+                       let line = governedLine(for: orbiters[index]) {
+                        orbiters[index].velocity = SpaceModelPhysics.ceilingLimitedVelocity(
+                            orbiters[index].velocity,
+                            height: impactPosition.y,
+                            ceiling: line,
+                            timeConstant: blipACeilingTimeConstant
+                        )
+                        orbiters[index].angularVelocity = SpaceModelPhysics.tiltGovernedAngularVelocity(
+                            orbiters[index].angularVelocity,
+                            orientation: orbiters[index].entity.orientation,
+                            wallStart: blipATiltWallStart,
+                            limit: blipAGovernedTiltLimit,
+                            wallStiffness: blipATiltWallStiffness,
+                            timeConstant: blipATiltTimeConstant,
+                            deltaTime: deltaTime
+                        )
+                    }
                     if collision.sweepProgress != nil {
                         // Continue the unused part of the frame after impact.
                         orbiters[index].entity.position = impactPosition
-                            + body.velocity * deltaTime * (1 - progress)
+                            + orbiters[index].velocity * deltaTime * (1 - progress)
                     }
                 }
+                let heightBeforeCorrection = orbiters[index].entity.position.y
                 orbiters[index].entity.position += normal * sign * correction * body.inverseMass
+                // The overlap correction must not lift a Blip-A past its ceiling.
+                if isUnderButtonRule(index), let ceiling = centerCeiling(for: orbiters[index]) {
+                    orbiters[index].entity.position.y = SpaceModelPhysics.ceilingClampedCorrectedHeight(
+                        corrected: orbiters[index].entity.position.y,
+                        previous: heightBeforeCorrection,
+                        ceiling: ceiling
+                    )
+                }
             }
             // Separating-velocity checks replace the old 180 ms collision blackout.
         }

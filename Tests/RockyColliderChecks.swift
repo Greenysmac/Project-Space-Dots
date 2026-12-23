@@ -8,7 +8,7 @@ import CryptoKit
 @main
 struct RockyColliderChecks {
     @MainActor static func main() async throws {
-        for (name, targetSize) in [("RockyModelCollision", Float(0.0816)), ("RockyShipCollision", Float(0.2646)), ("BlipAShipCollision", Float(0.30))] {
+        for (name, targetSize) in [("RockyModelCollision", Float(0.0816)), ("RockyShipCollision", Float(0.2646)), ("BlipAShipCollision", Float(1.50))] {
             let data = try Data(contentsOf: URL(fileURLWithPath: "Space Dots/\(name).json"))
             let collider = try JSONDecoder().decode(RockyMeshCollider.self, from: data)
             let sourceURL = URL(fileURLWithPath: "Space Dots/\(collider.sourceAsset)")

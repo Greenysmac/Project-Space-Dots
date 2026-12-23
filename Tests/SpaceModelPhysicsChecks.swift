@@ -21,7 +21,82 @@ struct SpaceModelPhysicsChecks {
             + 0.5 * simd_dot(localSpin * body.localInertia, localSpin)
     }
 
+    /// Tilt governor and settle bound: one finite step never ends above the limit, even
+    /// with transverse spin, and spin about body up passes through unchanged.
+    static func checkTiltGovernor() {
+        let limit: Float = 0.20
+        let dt: Float = 1.0 / 30.0
+        func governed(_ w: SIMD3<Float>, _ q: simd_quatf) -> SIMD3<Float> {
+            SpaceModelPhysics.tiltGovernedAngularVelocity(w, orientation: q,
+                wallStart: 0.16, limit: limit, wallStiffness: 4, timeConstant: 0.1,
+                deltaTime: dt)
+        }
+        func endTilt(_ w: SIMD3<Float>, _ q: simd_quatf) -> Float {
+            SpaceModelPhysics.finiteStepTilt(angularVelocity: w, orientation: q, deltaTime: dt)
+        }
+
+        // The review case: at the limit, a 6 rad/s transverse spin (about +z, tilt axis +x).
+        let atLimit = simd_quatf(angle: limit, axis: [1, 0, 0])
+        let transverse = SIMD3<Float>(0, 0, 6)
+        precondition(endTilt(transverse, atLimit) > 0.25, "setup: ungoverned step should overshoot")
+        precondition(endTilt(governed(transverse, atLimit), atLimit) <= limit + 0.0005)
+
+        // Spin about body up is untouched and adds no tilt.
+        let up = atLimit.act([0, 1, 0])
+        let spinOnly = up * 6
+        let spun = governed(spinOnly, atLimit)
+        precondition(abs(simd_dot(spun, up) - 6) < 0.001)   // spin about body up kept
+        precondition(simd_length(spun - simd_dot(spun, up) * up) < 0.01)   // only the wall's small push back
+        precondition(endTilt(spun, atLimit) <= limit + 0.0005)
+
+        // Settle path: a falling axis rate plus transverse spin stays at or under the limit.
+        let settled = SpaceModelPhysics.tiltBoundedAngularVelocity(transverse,
+            orientation: atLimit, axisRate: -0.5, limit: limit, deltaTime: dt)
+        precondition(endTilt(settled, atLimit) <= limit + 0.0005)
+        // Above the limit, the remainder adds nothing beyond what the axis rate gives.
+        let over = simd_quatf(angle: 0.30, axis: [1, 0, 0])
+        let overBound = SpaceModelPhysics.tiltBoundedAngularVelocity(transverse,
+            orientation: over, axisRate: -0.5, limit: limit, deltaTime: dt)
+        let axisOnly = SpaceModelPhysics.tiltBoundedAngularVelocity(.zero,
+            orientation: over, axisRate: -0.5, limit: limit, deltaTime: dt)
+        precondition(endTilt(overBound, over) <= endTilt(axisOnly, over) + 0.0005)
+
+        // Tilted body with a transverse spin whose world-up component is zero: the world-up
+        // component stays zero instead of picking up a projection onto body up.
+        let tilted = simd_quatf(angle: 0.15, axis: [1, 0, 0])
+        let roll = SIMD3<Float>(0, 0, 6)
+        let rolled = governed(roll, tilted)
+        precondition(abs(rolled.y) < 1e-4, "world-up spin \(rolled.y) appeared")
+        precondition(endTilt(rolled, tilted) <= limit + 0.0005)
+        let heading = SIMD3<Float>(0, 3, 0) + roll
+        precondition(abs(governed(heading, tilted).y - 3) < 1e-4)
+
+        // Seeded random orientations and spins up to 6 rad/s, starting at or under the limit.
+        var state: UInt64 = 0x5EED
+        func next() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float(state >> 40) / Float(1 << 24)
+        }
+        for _ in 0..<2000 {
+            let axis = simd_normalize(SIMD3<Float>(next() - 0.5, next() - 0.5, next() - 0.5) + [0, 0.01, 0])
+            let q = simd_normalize(simd_quatf(angle: next() * 6.28, axis: axis))
+            let angle = SpaceModelPhysics.tilt(of: q).angle
+            guard angle <= limit else { continue }
+            let w = SIMD3<Float>(next() - 0.5, next() - 0.5, next() - 0.5) * 12
+            precondition(endTilt(governed(w, q), q) <= limit + 0.0005,
+                "tilt \(angle) rate \(w) ended above limit")
+        }
+    }
+
     static func main() {
+        checkTiltGovernor()
+        // Overlap correction cannot lift a body past the ceiling.
+        let clamp = SpaceModelPhysics.ceilingClampedCorrectedHeight
+        precondition(clamp(-0.50, -0.52, -0.45) == -0.50)   // below ceiling: unchanged
+        precondition(clamp(-0.40, -0.46, -0.45) == -0.45)   // push would cross: stops at ceiling
+        precondition(clamp(-0.40, -0.44, -0.45) == -0.44)   // already above: not pushed higher
+        precondition(clamp(-0.47, -0.44, -0.45) == -0.47)   // downward move kept
+
         // Equal-mass elastic collision swaps velocities exactly.
         var first = body(velocity: [1, 0, 0])
         var second = body()

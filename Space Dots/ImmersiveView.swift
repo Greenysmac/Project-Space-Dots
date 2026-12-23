@@ -944,11 +944,16 @@ struct ImmersiveView: View {
             }
 
             _ = content.subscribe(to: ManipulationEvents.DidUpdateTransform.self) { event in
-                guard event.entity === panelGrip, sceneState.panelDrag != nil else { return }
-                sceneState.panelHandPosition = Self.handPosition(
-                    in: event.inputDeviceSet,
-                    viewer: sceneState.lastViewerPosition
-                )
+                if event.entity === panelGrip {
+                    guard sceneState.panelDrag != nil else { return }
+                    sceneState.panelHandPosition = Self.handPosition(
+                        in: event.inputDeviceSet,
+                        viewer: sceneState.lastViewerPosition
+                    )
+                    return
+                }
+                guard sceneState.spatialAssetsAreLoaded else { return }
+                orbitingModels.applyGestureScale(event.entity)
             }
 
             _ = content.subscribe(to: ManipulationEvents.DidHandOff.self) { event in
